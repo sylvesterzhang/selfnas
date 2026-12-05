@@ -106,14 +106,94 @@ func handleSignedFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	log_LinkUse(r, full)
+	// 包一层探针：原来的访问日志只记「写了多少字节、耗时多少」，分不清
+	// 「读到文件尾自然结束」和「播放器中途主动关连接」——投屏断流恰恰要分清这两者。
+	probe := &streamProbe{ResponseWriter: w}
+	started := time.Now()
+	defer logStreamEnd(r, full, probe, size, started)
+	// DLNA 渲染器靠这个头判断服务器是否支持 Range 分段拉取/拖动进度。
+	// 和 dlnaPush 里 protocolInfo 的 DLNA.ORG_OP=01 必须一致：只改一边，
+	// 电视仍可能按「不可 seek」处理，出现反复试探定位、播一会儿就停。
+	// 对普通下载/播放器无害，所有签名直链统一加上。
+	probe.Header().Set("contentFeatures.dlna.org", "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000")
+	probe.Header().Set("transferMode.dlna.org", "Streaming")
 	// inline：Safari 打开时优先就地播放；播放器会直接读流，不看这个头
-	w.Header().Set("Content-Disposition", "inline; filename*=UTF-8''"+urlEscape(filepath.Base(full)))
-	http.ServeFile(w, r, full)
+	probe.Header().Set("Content-Disposition", "inline; filename*=UTF-8''"+urlEscape(filepath.Base(full)))
+	http.ServeFile(probe, r, full)
 }
 
 func log_LinkUse(r *http.Request, full string) {
 	log.Printf("[直链] %s %s 取用 %s range=%q", clientIP(r), uaTag(r.UserAgent()),
 		filepath.Base(full), r.Header.Get("Range"))
+}
+
+// streamProbe 观察 /f 直链的实际写出过程。标准访问日志只有一个总字节数，
+// 回答不了「这次 Range 是读满了，还是播放器提前停读了」。包一层 ResponseWriter
+// 就能同时拿到 Range 起止、期望字节、真实写出字节、以及 Write 是否报错。
+//
+// 注意：故意不实现 io.ReaderFrom —— 否则 http.ServeFile 会走 ReadFrom 快路径，
+// 绕过我们的 Write，字节数和错误就都抓不到了。
+type streamProbe struct {
+	http.ResponseWriter
+	status   int
+	bytes    int64
+	writeErr error
+}
+
+func (w *streamProbe) WriteHeader(code int) {
+	w.status = code
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *streamProbe) Write(b []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(b)
+	w.bytes += int64(n)
+	if err != nil {
+		w.writeErr = err
+	}
+	return n, err
+}
+
+// Flush 透传底层的 Flusher，包一层不改变流式行为。
+func (w *streamProbe) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+// logStreamEnd 在请求收尾时打一条「流结束」诊断日志。how 的取值：
+//
+//	complete    写满了本次 Range 期望的字节（正常读到区间尾）
+//	short       没写满且底层无写错误（多半是播放器自己停读 / 停播）
+//	write-error 底层 Write 报错（客户端断开、连接重置等网络层问题）
+func logStreamEnd(r *http.Request, full string, p *streamProbe, size int64, started time.Time) {
+	if r.Method == http.MethodHead {
+		return // HEAD 没有 body，写 0 字节是预期行为
+	}
+	rh := r.Header.Get("Range")
+	start, end, ok := parseByteRange(rh, size)
+	if !ok {
+		start, end = 0, size-1
+	}
+	want := end - start + 1
+	if want < 0 {
+		want = 0
+	}
+	got := p.bytes
+	how := "complete"
+	if p.writeErr != nil {
+		how = "write-error"
+	} else if got < want {
+		how = "short"
+	}
+	pct := 0.0
+	if want > 0 {
+		pct = float64(got) * 100 / float64(want)
+	}
+	log.Printf("[直链·流结束] %s %s %s range=%q span=%d-%d want=%dB got=%dB(%.1f%%) how=%s status=%d cost=%s err=%v",
+		clientIP(r), uaTag(r.UserAgent()), filepath.Base(full), rh,
+		start, end, want, got, pct, how, p.status,
+		time.Since(started).Round(time.Millisecond), p.writeErr)
 }
 
 func urlEscape(s string) string {

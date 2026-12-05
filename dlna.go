@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -34,6 +35,49 @@ const (
 	dlnaCacheTTL   = 2 * time.Minute
 	dlnaDiscoverMS = 3 * time.Second // SSDP 收响应窗口（别学我：3000 不是 3 秒，是 3 微秒）
 )
+
+// ssdpBroadcastAddrs 返回各活跃网卡的子网定向广播地址（如 192.168.50.255:1900）。
+// 为什么需要：不少 DLNA 实现（如 Kodi 的 Platinum、部分国产盒子）只应答发到
+// 子网广播的 M-SEARCH，对标准组播 239.255.255.250 置之不理。只发组播就永远搜不到
+// 这类设备，只能干等它偶尔广播的 NOTIFY。这里按网卡算广播地址，不写死任何 IP。
+func ssdpBroadcastAddrs() []*net.UDPAddr {
+	out := []*net.UDPAddr{}
+	seen := map[string]bool{}
+	ifs, err := net.Interfaces()
+	if err != nil {
+		return out
+	}
+	for _, i := range ifs {
+		if i.Flags&net.FlagUp == 0 || i.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := i.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			ipn, ok := a.(*net.IPNet)
+			if !ok || ipn.IP.To4() == nil {
+				continue
+			}
+			ip := ipn.IP.To4()
+			mask := ipn.Mask
+			bc := make(net.IP, 4)
+			for j := 0; j < 4; j++ {
+				bc[j] = ip[j] | ^mask[j]
+			}
+			key := bc.String()
+			if key == "" || seen[key] {
+				continue
+			}
+			seen[key] = true
+			if ua, err := net.ResolveUDPAddr("udp4", key+":1900"); err == nil {
+				out = append(out, ua)
+			}
+		}
+	}
+	return out
+}
 
 type dlnaDevice struct {
 	UDN  string `json:"udn"`
@@ -199,9 +243,10 @@ func dlnaDeviceByUDN(udn string) *dlnaDevice {
 }
 
 // dlnaDiscover 找局域网内的 DLNA 渲染器，两条路一起走：
-//   1. M-SEARCH 主动问 —— 发三个 ST（AVTransport / MediaRenderer / rootdevice），
-//      有些设备对具体 ST 不应答只认 rootdevice，多问几声不亏；
-//   2. 同时加入组播组听 NOTIFY —— 很多国产盒子/电视不答 M-SEARCH，只主动广播 alive。
+//  1. M-SEARCH 主动问 —— 发三个 ST（AVTransport / MediaRenderer / rootdevice），
+//     有些设备对具体 ST 不应答只认 rootdevice，多问几声不亏；
+//  2. 同时加入组播组听 NOTIFY —— 很多国产盒子/电视不答 M-SEARCH，只主动广播 alive。
+//
 // 拿到候选后逐台拉描述文档，过滤出真有 AVTransport 服务的。
 func dlnaDiscover() []*dlnaDevice {
 	log.Printf("[DLNA] 开始扫描…")
@@ -226,8 +271,11 @@ func dlnaDiscover() []*dlnaDevice {
 	}
 	defer pc.Close()
 
-	// 三种 ST 各问一遍，间隔 300ms —— 同一 ST 问多遍设备也只答一次
+	// 三种 ST 各问一遍，间隔 300ms —— 同一 ST 问多遍设备也只答一次。
+	// 每种 ST 都同时发往标准组播 + 各网卡子网广播：组播覆盖守规矩的设备，
+	// 定向广播覆盖 Kodi/国产盒子这类只认子网广播的实现。
 	searches := []string{dlnaST, "urn:schemas-upnp-org:device:MediaRenderer:1", "upnp:rootdevice"}
+	targets := append([]*net.UDPAddr{gaddr}, ssdpBroadcastAddrs()...)
 	go func() {
 		for _, st := range searches {
 			msg := strings.Join([]string{
@@ -238,8 +286,10 @@ func dlnaDiscover() []*dlnaDevice {
 				"ST: " + st,
 				"", "",
 			}, "\r\n")
-			if _, err := pc.WriteTo([]byte(msg), gaddr); err != nil {
-				log.Printf("[DLNA] M-SEARCH(%s) 发送失败: %v", st, err)
+			for _, dst := range targets {
+				if _, err := pc.WriteTo([]byte(msg), dst); err != nil {
+					log.Printf("[DLNA] M-SEARCH(%s) -> %s 发送失败: %v", st, dst, err)
+				}
 			}
 			time.Sleep(300 * time.Millisecond)
 		}
@@ -437,6 +487,13 @@ func dlnaAbsURL(location, ctrl string) string {
 
 // dlnaSOAP 发一条 AVTransport 动作。UPnP 规定 body 里 & < > 都得转义。
 func dlnaSOAP(dev *dlnaDevice, action, argsXML string) error {
+	_, err := dlnaSOAPRaw(dev, action, argsXML)
+	return err
+}
+
+// dlnaSOAPRaw 同 dlnaSOAP，但把响应 body 交给调用方。
+// GetTransportInfo / GetPositionInfo 要看状态字段，body 不能丢。
+func dlnaSOAPRaw(dev *dlnaDevice, action, argsXML string) (string, error) {
 	body := `<?xml version="1.0" encoding="utf-8"?>` +
 		`<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">` +
 		`<s:Body><u:` + action + ` xmlns:u="` + dlnaST + `">` +
@@ -444,22 +501,22 @@ func dlnaSOAP(dev *dlnaDevice, action, argsXML string) error {
 		`</u:` + action + `></s:Body></s:Envelope>`
 	req, err := http.NewRequest(http.MethodPost, dev.controlURL, strings.NewReader(body))
 	if err != nil {
-		return err
+		return "", err
 	}
 	req.Header.Set("Content-Type", `text/xml; charset="utf-8"`)
 	req.Header.Set("SOAPACTION", `"`+dlnaST+`#`+action+`"`)
 	cli := &http.Client{Timeout: 6 * time.Second, Transport: dlnaNoProxy()}
 	resp, err := cli.Do(req)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
 	if resp.StatusCode >= 300 {
 		// UPnP 错误也在 body 里，截一段进日志方便真机排障
-		return dlnaErr{code: resp.StatusCode, body: string(b)}
+		return string(b), dlnaErr{code: resp.StatusCode, body: string(b)}
 	}
-	return nil
+	return string(b), nil
 }
 
 type dlnaErr struct {
@@ -495,7 +552,10 @@ func dlnaPush(dev *dlnaDevice, linkURL, title, mime string) error {
 		`<item id="0" parentID="0" restricted="0">` +
 		`<dc:title>` + dlnaEscape(title) + `</dc:title>` +
 		`<upnp:class>object.item.videoItem</upnp:class>` +
-		`<res protocolInfo="http-get:*:` + dlnaEscape(mime) + `:*">` + dlnaEscape(linkURL) + `</res>` +
+		// DLNA.ORG_OP=01 告诉渲染器「我支持 HTTP Range 分段拉取/拖动进度」。
+		// 缺了它，部分电视/盒子会禁用 seek 或用保守的缓冲策略，表现为反复试探定位、
+		// 播一会儿就停。protocolInfo 第四段 additionalInfo 用分号分隔键值。
+		`<res protocolInfo="http-get:*:` + dlnaEscape(mime) + `:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000">` + dlnaEscape(linkURL) + `</res>` +
 		`</item></DIDL-Lite>`
 	// CurrentURIMetaData 是字符串参数，DIDL 整体要再转义一层
 	args := `<CurrentURI>` + dlnaEscape(linkURL) + `</CurrentURI>` +
@@ -508,6 +568,147 @@ func dlnaPush(dev *dlnaDevice, linkURL, title, mime string) error {
 
 func dlnaStop(dev *dlnaDevice) error {
 	return dlnaSOAP(dev, "Stop", "")
+}
+
+// ---------- 投屏会话诊断 ----------
+//
+// 只发 SetAVTransportURI + Play 是不够的：电视什么时候停、停在哪，
+// 控制点（我们）默认是看不见的。DLNA 允许用 GetTransportInfo / GetPositionInfo
+// 主动查状态，这里就挂一个轻量轮询，把「谁停的、停在哪一秒」写进日志。
+// 之前断流只能看到一条 /f 直链连接结束，分不清是电视自己停了还是文件读完了。
+
+type castSession struct {
+	udn       string
+	name      string
+	tvIP      string
+	file      string
+	size      int64
+	expireAt  time.Time
+	startedAt time.Time
+	done      chan struct{}
+	lastState string
+	ticks     int
+}
+
+var (
+	castMu      sync.Mutex
+	castActive  = map[string]*castSession{} // udn → 当前会话
+	castPollInt = 15 * time.Second
+)
+
+// dlnaXMLText 从 SOAP 响应里抠出一个元素的文本（UPnP 返回带各种命名空间，
+// 用 encoding/xml 反而要层层套 struct，按标签名找最省心）。
+func dlnaXMLText(body, tag string) string {
+	open := "<" + tag + ">"
+	i := strings.Index(body, open)
+	if i < 0 {
+		return ""
+	}
+	rest := body[i+len(open):]
+	j := strings.Index(rest, "</"+tag+">")
+	if j < 0 {
+		return ""
+	}
+	return strings.TrimSpace(rest[:j])
+}
+
+// dlnaTrackStart 在推送成功后登记会话并开始轮询。同一台电视重新推：
+// 先把旧轮询停掉，避免两条协程同时查一台设备、日志互相打架。
+func dlnaTrackStart(dev *dlnaDevice, udn, file string, size int64, expire time.Time) {
+	castMu.Lock()
+	if old := castActive[udn]; old != nil {
+		close(old.done)
+	}
+	tvIP := "-"
+	if u, err := url.Parse(dev.controlURL); err == nil {
+		tvIP = u.Host
+	}
+	s := &castSession{
+		udn: udn, name: dev.Name, tvIP: tvIP, file: file, size: size,
+		expireAt: expire, startedAt: time.Now(), done: make(chan struct{}),
+	}
+	castActive[udn] = s
+	castMu.Unlock()
+
+	log.Printf("[投屏·会话] 开始 udn=%s 设备=%s 电视=%s 文件=%s 大小=%dB 链接到期=%s",
+		udn, dev.Name, tvIP, file, size, expire.Format("15:04:05"))
+	go dlnaTrackPoll(s, dev)
+}
+
+// dlnaTrackStop 主动结束会话（用户点了停止）。reason 直接写进日志。
+func dlnaTrackStop(udn, reason string) {
+	castMu.Lock()
+	s := castActive[udn]
+	if s != nil {
+		delete(castActive, udn)
+		close(s.done)
+	}
+	castMu.Unlock()
+	if s != nil {
+		log.Printf("[投屏·会话] 结束 udn=%s 原因=%s 文件=%s 持续=%s",
+			udn, reason, s.file, time.Since(s.startedAt).Round(time.Millisecond))
+	}
+}
+
+// dlnaTrackPoll 定时查电视状态。状态变化必记，正常播放每分钟一条心跳，
+// 状态变成 STOPPED / NO_MEDIA_PRESENT 就判定「电视端停播」并收工。
+func dlnaTrackPoll(s *castSession, dev *dlnaDevice) {
+	ticker := time.NewTicker(castPollInt)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.done:
+			return
+		case <-ticker.C:
+		}
+
+		// 超过链接有效期 1 小时还没停，说明电视那边状态一直没上报，别无限查下去
+		if time.Now().After(s.expireAt.Add(time.Hour)) {
+			log.Printf("[投屏·会话] 停止轮询 udn=%s 原因=超过链接有效期 文件=%s", s.udn, s.file)
+			dlnaTrackStop(s.udn, "expire")
+			return
+		}
+
+		infoBody, err1 := dlnaSOAPRaw(dev, "GetTransportInfo", "")
+		posBody, err2 := dlnaSOAPRaw(dev, "GetPositionInfo", "")
+		state := dlnaXMLText(infoBody, "CurrentTransportState")
+		rel := dlnaXMLText(posBody, "RelTime")
+		dur := dlnaXMLText(posBody, "TrackDuration")
+
+		if err1 != nil || err2 != nil {
+			log.Printf("[投屏·状态] udn=%s 查询失败 info=%v pos=%v（设备可能不响应状态查询）",
+				s.udn, err1, err2)
+			continue
+		}
+		if state == "" {
+			log.Printf("[投屏·状态] udn=%s 响应里没有 CurrentTransportState，原始=%s", s.udn, truncLog(infoBody, 200))
+			continue
+		}
+
+		s.ticks++
+		changed := state != s.lastState
+		if changed || s.ticks%4 == 0 {
+			log.Printf("[投屏·状态] udn=%s 设备=%s state=%s 进度=%s/%s 文件=%s",
+				s.udn, s.name, state, rel, dur, s.file)
+		}
+		s.lastState = state
+
+		switch strings.ToUpper(state) {
+		case "STOPPED", "NO_MEDIA", "NO_MEDIA_PRESENT", "PAUSED_PLAYBACK":
+			log.Printf("[投屏·会话] 电视端停止 udn=%s state=%s 进度=%s/%s 持续=%s 文件=%s ← 非 SelfNAS 主动停止",
+				s.udn, state, rel, dur, time.Since(s.startedAt).Round(time.Millisecond), s.file)
+			dlnaTrackStop(s.udn, "tv-stopped:"+state)
+			return
+		}
+	}
+}
+
+func truncLog(s string, n int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if len(s) > n {
+		return s[:n]
+	}
+	return s
 }
 
 // dlnaMime 按扩展名给电视报 MIME —— 有些渲染器看见 application/octet-stream 直接拒播。
@@ -617,6 +818,7 @@ func handleDlnaPlay(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 502, "推送到「"+dev.Name+"」失败: "+err.Error(), nil)
 		return
 	}
+	dlnaTrackStart(dev, b.UDN, filepath.Base(full), st.Size(), time.Unix(exp, 0))
 	writeJSON(w, 0, "已推送到「"+dev.Name+"」，电视上开始播放", map[string]string{"name": dev.Name})
 }
 
@@ -642,6 +844,7 @@ func handleDlnaStop(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 502, "停止失败: "+err.Error(), nil)
 		return
 	}
+	dlnaTrackStop(b.UDN, "用户主动停止")
 	writeJSON(w, 0, "已停止", nil)
 }
 
@@ -679,20 +882,31 @@ func dlnaAddManual(spec string) (*dlnaDevice, error) {
 			host = strings.TrimSpace(spec[:i])
 		}
 	}
-	location := fmt.Sprintf("http://%s:%d/description.xml", host, port)
+	base := fmt.Sprintf("http://%s:%d", host, port)
+	// 描述文档路径各家不一样：标准 UPnP 用 /description.xml，但 Kodi（安卓盒子/电视
+	// 上常见）直接把 <root> 放在 "/" 根路径，请求 /description.xml 会 404。
+	// 两个候选都试，谁解析出 AVTransport 就用谁。
+	locations := []string{base + "/description.xml", base + "/"}
 	// 1 小时内成功直连过就直接复用，不去反复打扰电视
 	dlnaMu.Lock()
-	if rec, ok := dlnaManualSeen[location]; ok && time.Since(rec.last) < time.Hour {
-		dlnaMu.Unlock()
-		return rec.dev, nil
+	for _, loc := range locations {
+		if rec, ok := dlnaManualSeen[loc]; ok && time.Since(rec.last) < time.Hour {
+			dlnaMu.Unlock()
+			return rec.dev, nil
+		}
 	}
 	dlnaMu.Unlock()
-	udn, name, ctrl, err := dlnaDescribe(location)
-	if err != nil {
-		return nil, fmt.Errorf("连不上 %s：%v", location, err)
+	var udn, name, ctrl, location string
+	var err error
+	for _, loc := range locations {
+		udn, name, ctrl, err = dlnaDescribe(loc)
+		if err == nil && ctrl != "" {
+			location = loc
+			break
+		}
 	}
-	if ctrl == "" {
-		return nil, fmt.Errorf("%s 上没有 AVTransport 服务（可能不是投屏设备）", location)
+	if err != nil || ctrl == "" {
+		return nil, fmt.Errorf("连不上 %s（试过 /description.xml 和 / 根路径）：%v", base, err)
 	}
 	key := dlnaUDN(udn, location)
 	dev := &dlnaDevice{UDN: key, Name: name, controlURL: ctrl}
