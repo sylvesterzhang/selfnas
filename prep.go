@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha1"
 	"encoding/hex"
 	"log"
@@ -27,6 +28,13 @@ var (
 	cacheJobs  = map[string]*cacheJob{} // key -> 正在生成的任务
 	cacheDir   string
 	cacheLimit int64 = 30 << 30 // 30GB：超了就删最旧的，别把盘塞满
+
+	// .part 是 ffmpeg 写到一半的临时文件。正常完成会 rename 成 .mp4，
+	// 但进程被强杀 / 转码卡死被杀时来不及删，就会永久残留、白占几个 GB。
+	// stalePartAge：超过这个时长还没变成成品的 .part 视为残骸，启动时清掉。
+	// 选 2 小时：正常换封装几秒~几分钟；真转码 h264 的长片也就几十分钟，
+	// 留足余量，不会因为某次慢转码把正在写的文件误删。
+	stalePartAge = 2 * time.Hour
 )
 
 type cacheJob struct {
@@ -42,6 +50,33 @@ func initCacheDir() {
 		return
 	}
 	log.Printf("[缓存] 目录 %s，上限 %.0fGB", cacheDir, float64(cacheLimit)/(1<<30))
+	cleanStaleParts(cacheDir)
+}
+
+// cleanStaleParts 启动时清掉上次进程留下的转码残骸（.part）。
+// 只删「修改时间超过 stalePartAge」的：刚启动没有活跃转码，但保险起见
+// 不碰时间很新的（万一是别的实例/刚写的），把误删风险降到最低。
+func cleanStaleParts(dir string) {
+	now := time.Now()
+	var n int
+	var freed int64
+	_ = filepath.Walk(dir, func(p string, fi os.FileInfo, err error) error {
+		if err != nil || fi.IsDir() || !strings.HasSuffix(p, ".part") {
+			return nil
+		}
+		if now.Sub(fi.ModTime()) < stalePartAge {
+			return nil
+		}
+		sz := fi.Size()
+		if os.Remove(p) == nil {
+			n++
+			freed += sz
+		}
+		return nil
+	})
+	if n > 0 {
+		log.Printf("[缓存] 清理陈旧转码残骸 %d 个，释放 %.1fGB", n, float64(freed)/(1<<30))
+	}
 }
 
 // cacheKey 把「同一个文件 + 同一种处理方式」映射到同一个缓存文件。
@@ -138,12 +173,20 @@ func prepMP4(full string, st os.FileInfo, key string, tag string, enc string, ro
 	args = append(args, "-sn", "-dn", "-movflags", "+faststart", "-f", "mp4", tmp)
 
 	t0 := time.Now()
-	out, err := exec.Command(ffm, args...).CombinedOutput()
+	// 兜底超时：换封装是 copy，几秒~几分钟；真转码 h264 的长片也就几十分钟。
+	// 没有超时的话 ffmpeg 一旦挂住（源文件坏、解码卡死），这个 .part 会一直
+	// 写/占着，进程重启前没人回收。到点杀进程，err 分支会删掉 tmp。
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Hour)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, ffm, args...).CombinedOutput()
 	if err != nil {
 		_ = os.Remove(tmp)
 		msg := strings.TrimSpace(string(out))
 		if len(msg) > 300 {
 			msg = msg[len(msg)-300:]
+		}
+		if ctx.Err() == context.DeadlineExceeded {
+			msg = "转码超过 2 小时已中止: " + msg
 		}
 		j.err = "准备失败: " + msg
 		log.Printf("[缓存] 生成失败 %s: %v %s", filepath.Base(full), err, msg)
@@ -190,12 +233,18 @@ func trimCache() {
 	var total int64
 	hlsRoot := filepath.Join(cacheDir, "hls")
 	_ = filepath.Walk(cacheDir, func(p string, fi os.FileInfo, err error) error {
-		if err != nil || fi.IsDir() || strings.HasSuffix(p, ".part") {
+		if err != nil || fi.IsDir() {
 			return nil
 		}
 		// HLS 直播转码的分片归 hls.go 的 janitor 管(闲置 4 分钟整目录删)，
 		// 不参与这里的 30GB 配额，否则看到一半整片分片被当"最旧文件"清掉
 		if strings.HasPrefix(p, hlsRoot+string(os.PathSeparator)) {
+			return nil
+		}
+		// .part 也算进配额：它同样占磁盘。以前无条件跳过，导致 39GB 残骸
+		// 完全不入统计、30GB 上限永远触发不了，越堆越多。这里纳入统计和删除，
+		// 但只删「够旧」的 .part（正在写的 mtime 很新），避免误伤活跃转码。
+		if strings.HasSuffix(p, ".part") && time.Since(fi.ModTime()) < stalePartAge {
 			return nil
 		}
 		files = append(files, struct {
@@ -350,7 +399,7 @@ func handleFSCacheFile(w http.ResponseWriter, r *http.Request) {
 	}
 	name := strings.TrimPrefix(r.URL.Path, "/api/fs/cache/")
 	// 只允许「两段定长 hex + .mp4」，避免任何路径穿越
-	if len(name) != 44 || !strings.HasSuffix(name, ".mp4") {  // sha1 40 + ".mp4"
+	if len(name) != 44 || !strings.HasSuffix(name, ".mp4") { // sha1 40 + ".mp4"
 		http.NotFound(w, r)
 		return
 	}
